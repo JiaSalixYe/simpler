@@ -54,6 +54,8 @@ def _bare_worker(level: int, *, chip: int = 0, sub: int = 0, next_level: int = 0
     w._owner_instance_id = mint_owner_instance_id()
     w._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(w._owner_instance_id)
     w._buffers = {}
+    w._free_host_slots = []
+    w._host_group_mappings = None
     w._hierarchical_start_mu = threading.Lock()
     w._hierarchical_start_cv = threading.Condition(w._hierarchical_start_mu)
     w._accepted_run_handles = set()
@@ -188,6 +190,26 @@ def test_release_buffer_drops_only_its_own_entry():
         # A second release of the same buffer is a no-op, not a KeyError on the registry.
         w.release_buffer(drop)
         assert list(w._buffers.values()) == [keep]
+    finally:
+        _drain(w)
+
+
+def test_late_worker_release_invalidates_only_the_closed_generation(monkeypatch):
+    w = _bare_worker(3, chip=1)
+    w._host_group_mappings = object()
+    released = []
+    monkeypatch.setattr(w, "_release_import_recursive", released.append)
+    try:
+        first = w._create_buffer_locked(64)
+        first.close()
+        second = w._create_buffer_locked(128)
+        assert second.identity.buffer_id == first.identity.buffer_id
+        assert second.identity.generation == first.identity.generation + 1
+        w.release_buffer(first)
+        w.release_buffer(first)
+        assert released == [first.identity]
+        assert w._buffers == {second.identity: second}
+        assert w._create_buffer_locked(64).identity.buffer_id != second.identity.buffer_id
     finally:
         _drain(w)
 

@@ -316,6 +316,40 @@ def test_cached_maps_allow_callback_subviews_and_group_dispatch(l3):
     assert [local.tensor(0).data for _, local in l3.local_args] == [0x1000018, 0x1010018] * 2
 
 
+@pytest.mark.parametrize("transfer", [TensorTransfer.MAP, TensorTransfer.H2D, TensorTransfer.NONE])
+def test_host_retirement_is_bounded_across_generations(l3, transfer):
+    worker = l3.worker
+    stale = []
+    for epoch in range(6):
+        buf = worker.create_buffer(64)
+        args = TaskArgs()
+        args.add_tensor(buf.tensor((4,), DataType.INT32), transfer=transfer)
+        rank = epoch % 2
+
+        def submit(orch, _outer, config):
+            orch.submit_next_level(l3.handle, args, config, worker=rank)
+
+        worker.submit(submit, TaskArgs()).wait()
+        stale.append((rank, args))
+        if epoch % 3:
+            worker.release_buffer(buf)
+        else:
+            buf.close()
+        assert list(worker._buffers.values()) == [l3.table]
+
+    for call in reversed(l3.transport.control_payload.call_args_list):
+        _, rank, _, payload, _ = call.args
+        l3.children[rank].handle(payload)
+    assert all(len(child._retired) == 1 for child in l3.children)
+    for rank, args in stale:
+        with pytest.raises(ValueError, match="retired"):
+            l3.children[rank].acquire(1, args)
+        with pytest.raises(ValueError, match="Host"):
+            worker._l3_host_mappings().acquire(1, args, 1 - rank)
+    # The earliest allocation has never been submitted.
+    worker.submit(dispatch_both(l3), TaskArgs()).wait()
+
+
 def test_new_backing_maps_with_a_previous_run_still_accepted(l3):
     first = l3.worker.submit(dispatch_both(l3), TaskArgs())
     second_table = l3.worker.create_buffer(128)

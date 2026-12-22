@@ -430,6 +430,9 @@ class Buffer:
         default=None, init=False, compare=False, repr=False
     )
 
+    _host_registration: tuple[weakref.ReferenceType, CanonicalIdentity] | None = field(
+        default=None, init=False, compare=False, repr=False
+    )
     _release_mpi_imports: Any = field(default=None, init=False, compare=False, repr=False)
     _host_lock: Any = field(default_factory=threading.RLock, init=False, compare=False, repr=False)
 
@@ -529,6 +532,15 @@ class Buffer:
         A failed unregister retains the sealed backing for cleanup retry. A busy
         refusal leaves healthy storage available; close is not a device fence.
         """
+        host = self._host_registration
+        if self._close_backing() and host is not None:
+            owner, identity = host
+            worker = owner()
+            if worker is not None and worker._host_group_mappings is not None:
+                worker._drop_closed_buffer(self, identity)
+
+    def _close_backing(self) -> bool:
+        """Only the caller that closes the mapping can return the slot."""
         if isinstance(self.shm, HostBufferMapping):
             raise ValueError("Host domain buffers borrow shared memory; use domain.release()")
         registration = self._mapping_registration
@@ -559,7 +571,7 @@ class Buffer:
             self.closed = True
             shm = self.shm
             if shm is None:
-                return
+                return False
             try:
                 shm.close()
             finally:
@@ -567,6 +579,7 @@ class Buffer:
                     shm.unlink()
                     self.unlinked = True
             self.shm = None
+            return True
 
 
 @contextmanager

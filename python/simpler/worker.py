@@ -6961,6 +6961,7 @@ class Worker:
         self._device_group_directory: tempfile.TemporaryDirectory | None = None
         self._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(self._owner_instance_id)
         self._buffers: dict[CanonicalIdentity, Buffer] = {}
+        self._free_host_slots: list[CanonicalIdentity] = []
         # A nested task sees a fresh descriptor. Only the private backing is
         # registered for teardown and shared with downstream MPI endpoints.
         self._mpi_host_loans: dict[CanonicalIdentity, tuple[Buffer, Buffer]] = {}
@@ -16547,6 +16548,7 @@ class Worker:
                     )
 
                 self._host_group_mappings = ParentHostMappings(
+                    owner_instance_id=owner_instance_id,
                     members=members,
                     # CLOSED fences new operations; admitted callbacks retain
                     # this exact context until their operation leases drain.
@@ -16907,7 +16909,12 @@ class Worker:
             generation=int(identity.generation),
         )
         with self._registry_lock:
-            self._buffers[identity] = buffer
+            if self.level == 3:
+                # A failed allocation must not consume a reusable slot.
+                if self._free_host_slots:
+                    buffer.identity = self._free_host_slots.pop()
+                buffer._host_registration = weakref.ref(self), buffer.identity
+            self._buffers[buffer.identity] = buffer
         return buffer
 
     def _close_chip_import_registry(self) -> None:
@@ -16967,8 +16974,10 @@ class Worker:
             with self._registry_lock:
                 owner = self._buffers.get(identity)
                 if owner is None and buffer.closed and bytes(identity.owner_instance_id) == self._owner_instance_id:
-                    return
-                if owner is not buffer:
+                    # Direct close returns the slot but leaves import cleanup to release_buffer.
+                    if buffer._host_registration != (weakref.ref(self), identity):
+                        return
+                elif owner is not buffer:
                     raise ValueError("Worker.release_buffer requires a Buffer created by this Worker")
         if not buffer.closed:
             # Exclusive, not shared: `shared()` would already exclude admission and so
@@ -16989,11 +16998,29 @@ class Worker:
                 for touched in self._chip_run_touched_identities.values():
                     if identity in touched:
                         raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight L2 run")
-        buffer.close()
+        self._close_owned_buffer(buffer, identity)
+
+    def _close_owned_buffer(self, buffer: Buffer, identity: CanonicalIdentity) -> None:
+        if buffer._host_registration is not None:
+            buffer._close_backing()
+        else:
+            buffer.close()
         self._release_import_recursive(identity)
-        if registration is None:
-            with self._registry_lock:
-                self._buffers.pop(identity, None)
+        if buffer._source_registration is None:
+            self._drop_closed_buffer(buffer, identity)
+            buffer._host_registration = None
+
+    def _drop_closed_buffer(self, buffer: Buffer, identity: CanonicalIdentity) -> None:
+        with self._registry_lock:
+            if self._buffers.get(identity) is not buffer:
+                return
+            del self._buffers[identity]
+            if buffer._host_registration is None or self._host_group_mappings is None:
+                return
+            if identity.generation < (1 << 32) - 1:
+                self._free_host_slots.append(
+                    CanonicalIdentity(identity.owner_instance_id, identity.buffer_id, identity.generation + 1)
+                )
 
     def teardown_reports(self) -> dict[int, TeardownReport]:
         """What each reaped chip child observed about its own device teardown.
@@ -18981,6 +19008,7 @@ class Worker:
                             self._callable_registry = {}
                             self._identity_registry = {}
                             self._live_handles = {}
+                            self._free_host_slots.clear()
                     cleanup_complete = (
                         drain_complete and (not teardown_tree or teardown_completed) and self._close_cleanup_complete()
                     )
