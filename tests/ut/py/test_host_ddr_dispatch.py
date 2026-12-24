@@ -9,13 +9,19 @@
 """Worker and orchestration boundaries for collective Host mappings, without hardware."""
 
 import itertools
+import os
+import signal
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+from dataclasses import replace
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from simpler.buffer import ImportContext, ImportRegistry
+from simpler import worker as worker_module
+from simpler.buffer import ImportContext, ImportRegistry, _HostBufferRegistry
 from simpler.comm_endpoints import DEVICE_AICPU
 from simpler.host_ddr_l3 import ChildHostMappings, _decode
 from simpler.orchestrator import Orchestrator
@@ -45,6 +51,7 @@ def l3(monkeypatch):
     )
     worker._lifecycle = _Lifecycle.READY
     worker._chip_shms = [None, None]
+    worker._host_buffers = _HostBufferRegistry(worker._registry_lock, worker._buffers)
     events = []
     imports, children, chips = [], [], []
     for rank in range(2):
@@ -244,8 +251,6 @@ def test_child_map_does_not_require_outer_map(l3, platform, outer_none):
 @pytest.mark.parametrize("separate_runs", [False, True], ids=["same-run", "cross-run"])
 @pytest.mark.parametrize("successor_needs_recovery", [False, True])
 def test_failed_run_releases_only_proven_successor_buffers(l3, monkeypatch, successor_needs_recovery, separate_runs):
-    from simpler import worker as worker_module  # noqa: PLC0415
-
     from tests.ut.py.test_worker.test_host_worker import _FakeChipRun, _TwoFrameLoopHarness  # noqa: PLC0415
 
     exclusive = l3.worker.create_buffer(128)
@@ -354,6 +359,207 @@ def test_cached_maps_allow_callback_subviews_and_group_dispatch(l3):
     assert all(chip._map_host_ddr.call_count == 1 for chip in l3.chips)
     l3.transport.control_payload.assert_not_called()
     assert [local.tensor(0).data for _, local in l3.local_args] == [0x1000018, 0x1010018] * 2
+
+
+def _replay_cleanup(l3):
+    for call in reversed(l3.transport.control_payload.call_args_list):
+        _, rank, _, payload, _ = call.args
+        l3.children[rank].handle(payload)
+
+
+def _released_imports(l3):
+    return [
+        worker_module._unpack_identity_wire(call.args[3])
+        for call in l3.transport.broadcast_control_all.call_args_list
+        if call.args[:2] == (WorkerType.NEXT_LEVEL, worker_module._CTRL_IMPORT_RELEASE)
+    ]
+
+
+@pytest.fixture
+def both_entry(l3):
+    return l3.worker.register(dispatch_both(l3), kind="orch")
+
+
+def test_late_worker_release_invalidates_only_the_closed_generation(l3, both_entry):
+    worker, first = l3.worker, l3.table
+    worker.submit(both_entry, TaskArgs()).wait()
+    first.close()
+    second = worker.create_buffer(128)
+    assert second.identity.buffer_id == first.identity.buffer_id
+    assert second.identity.generation == first.identity.generation + 1
+    for invalid in (copy(first), replace(first)):
+        with pytest.raises(ValueError, match="created by this Worker"):
+            worker.release_buffer(invalid)
+    l3.native = second.tensor((4,), DataType.INT32)
+    pending = worker.submit(both_entry, TaskArgs())
+    _replay_cleanup(l3)
+    worker.release_buffer(first)
+    worker.release_buffer(first)
+    assert _released_imports(l3) == [first.identity]
+    assert worker._buffers == {second.identity: second}
+    assert worker.create_buffer(64).identity.buffer_id != second.identity.buffer_id
+    for rank, child in enumerate(l3.children):
+        assert child.resolve(l3.native)[0] == l3.chips[rank]._map_host_ddr.return_value
+        assert l3.imports[rank].require(second.identity).shm.name == second.shm.name
+    pending.wait()
+
+
+@pytest.mark.parametrize("transfer", [TensorTransfer.MAP, TensorTransfer.H2D, TensorTransfer.NONE])
+def test_host_retirement_is_bounded_across_generations(l3, both_entry, transfer):
+    worker = l3.worker
+    stale = []
+
+    def submit(orch, args, config):
+        orch.submit_next_level(l3.handle, args, config, worker=rank)
+
+    entry = worker.register(submit, kind="orch")
+    for rank in (0, 1, 0, 1):
+        first, second, third = (worker.create_buffer(64) for _ in range(3))
+        for buf in (second, third, first):
+            args = TaskArgs()
+            args.add_tensor(buf.tensor((4,), DataType.INT32), transfer=transfer)
+            worker.submit(entry, args).wait()
+            stale.append((rank, args))
+        worker.release_buffer(third)
+        first.close()
+        worker.release_buffer(second)
+        assert all(buf._mapping_registration is None for buf in (first, second, third))
+        assert list(worker._buffers.values()) == [l3.table]
+        assert not l3.imports[rank]._by_identity
+
+    retired = [child._retired.copy() for child in l3.children]
+    assert all(len(slots) == 3 for slots in retired)
+    _replay_cleanup(l3)
+    assert [child._retired for child in l3.children] == retired
+    for rank, args in stale:
+        with pytest.raises(ValueError, match="retired"):
+            l3.children[rank].acquire(1, args)
+        with pytest.raises(ValueError, match="Host"):
+            worker._l3_host_mappings().acquire(1, args, 1 - rank)
+    # The earliest allocation has never been submitted.
+    worker.submit(both_entry, TaskArgs()).wait()
+
+
+@pytest.mark.parametrize("admission", ["Host mapping", "release_buffer"])
+def test_close_can_take_over_late_host_release(l3, both_entry, monkeypatch, admission):
+    worker, buf = l3.worker, l3.table
+    worker.submit(both_entry, TaskArgs()).wait()
+    if admission == "release_buffer":
+        buf.close()
+    lease = worker._operation_lease
+
+    def close_first(api, **kwargs):
+        if api == admission:
+            pool.submit(worker.close).result(timeout=5)
+        return lease(api, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as scoped:
+        scoped.setattr(worker, "_operation_lease", close_first)
+        worker.release_buffer(buf)
+    assert worker._lifecycle is _Lifecycle.CLOSED and buf.closed and not worker._buffers
+    l3.transport.broadcast_control_all.assert_not_called()
+
+
+def test_fork_rejects_closed_host_handle_before_inherited_lock(l3, both_entry):
+    worker, buf = l3.worker, l3.table
+    worker.submit(both_entry, TaskArgs()).wait()
+    buf.close()
+    with worker._registry_lock:
+        pid = os.fork()
+        if pid == 0:
+            signal.alarm(3)
+            try:
+                worker.release_buffer(buf)
+            except ValueError as error:
+                os._exit(0 if "another process" in str(error) else 2)
+            except BaseException:
+                os._exit(3)
+            os._exit(4)
+        _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    worker.release_buffer(buf)
+
+
+@pytest.mark.parametrize("during_close", [False, True])
+def test_concurrent_host_release_propagates_import_cleanup_failure(l3, both_entry, monkeypatch, during_close):
+    worker, buf = l3.worker, l3.table
+    worker.submit(both_entry, TaskArgs()).wait()
+    entered = threading.Event()
+
+    def fail(*_args, **_kwargs):
+        assert worker._active_ops > 0
+        entered.set()
+        if during_close:
+            with worker._hierarchical_start_cv:
+                assert worker._hierarchical_start_cv.wait_for(lambda: worker._lifecycle is _Lifecycle.CLOSED, timeout=5)
+        raise RuntimeError("import cleanup failed")
+
+    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as scoped:
+        scoped.setattr(l3.transport.broadcast_control_all, "side_effect", fail)
+        release = pool.submit(worker.release_buffer, buf)
+        if during_close:
+            assert entered.wait(5)
+            worker.close()
+        with pytest.raises(RuntimeError, match="import cleanup failed"):
+            release.result()
+    if during_close:
+        assert not worker._buffers and not worker._active_ops
+        return
+    buf.close()
+    assert worker._buffers[buf.identity] is buf
+    worker.release_buffer(buf)
+    assert worker.create_buffer(64).identity.buffer_id == buf.identity.buffer_id
+
+
+def test_concurrent_host_release_retries_child_import_cleanup(l3, both_entry):
+    worker, buf = l3.worker, l3.table
+    worker.submit(both_entry, TaskArgs()).wait()
+    # A derived view keeps only the second child's CPU import busy after device unmap.
+    imported = l3.imports[1].require(buf.identity)
+    with imported.shm.buf[:1]:
+        with pytest.raises(RuntimeError, match="RELEASE failed") as error:
+            worker.release_buffer(buf)
+    assert isinstance(error.value.__cause__, BufferError)
+    assert all(chip._unmap_host_ddr.called for chip in l3.chips)
+    assert not l3.children[0].holds_resources and l3.children[1].holds_resources
+    assert l3.imports[1].require(buf.identity) is imported
+    l3.transport.broadcast_control_all.assert_not_called()
+    assert worker._buffers[buf.identity] is buf and not buf.closed and not buf.unlinked
+    assert worker.create_buffer(64).identity.buffer_id != buf.identity.buffer_id
+
+    entered, contended = threading.Event(), threading.Event()
+    lock = buf._host_registration.release_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                contended.set()
+                assert lock.acquire(timeout=5)
+
+        def __exit__(self, *_):
+            lock.release()
+
+    def broadcast(worker_type, command, *_args, **_kwargs):
+        if (worker_type, command) == (WorkerType.NEXT_LEVEL, worker_module._CTRL_IMPORT_RELEASE):
+            entered.set()
+            assert contended.wait(5), "second release did not contend during import cleanup"
+        return []
+
+    buf._host_registration.release_lock = ObservedLock()
+    l3.transport.broadcast_control_all.side_effect = broadcast
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        release = pool.submit(worker.release_buffer, buf)
+        assert entered.wait(5)
+        buf.close()
+        assert worker.create_buffer(64).identity.buffer_id != buf.identity.buffer_id
+        worker.release_buffer(buf)
+        release.result()
+    assert _released_imports(l3) == [buf.identity]
+    assert all(chip._unmap_host_ddr.call_count == 1 for chip in l3.chips)
+    assert not any(child.holds_resources for child in l3.children)
+    assert all(not registry._by_identity for registry in l3.imports)
+    assert buf.closed and buf.unlinked and buf.identity not in worker._buffers
+    assert worker.create_buffer(64).identity.buffer_id == buf.identity.buffer_id
 
 
 def test_new_backing_maps_with_a_previous_run_still_accepted(l3):
@@ -470,6 +676,9 @@ def test_failed_close_keeps_backing_and_transport_for_retry(l3):
     l3.chips[1]._unmap_host_ddr.side_effect = RuntimeError("unregister failed")
     with pytest.raises(RuntimeError, match="RELEASE failed"):
         l3.worker.close()
+    with pytest.raises(RuntimeError, match="READY"):
+        l3.worker.release_buffer(l3.table)
+    assert l3.table.shm is not None
     assert not l3.table.closed and not l3.table.unlinked
     l3.transport.close.assert_not_called()
     l3.chips[1]._unmap_host_ddr.side_effect = None
@@ -539,7 +748,10 @@ def test_raw_close_in_callback_refuses_without_poisoning_mapping(l3):
 def test_unsupported_l3_child_map_is_refused_before_dispatch(l3, platform, runtime):
     l3.worker._config["platform"] = platform
     l3.worker._config["runtime"] = runtime
+    l3.worker._host_buffers = None
+    callback = Mock(wraps=dispatch_both(l3))
     with pytest.raises(RuntimeError, match="L3 MAP requires"):
-        l3.worker.submit(l3.worker.register(dispatch_both(l3), kind="orch"), TaskArgs())
+        l3.worker.submit(l3.worker.register(callback, kind="orch"), TaskArgs())
+    callback.assert_called_once()
     l3.native_orch.submit_next_level_group.assert_not_called()
     l3.transport.control_payload.assert_not_called()

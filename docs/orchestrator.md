@@ -902,11 +902,11 @@ uint64_t Orchestrator::alloc(
     int32_t scope_ref = (scope_.depth() > 0) ? 1 : 0;
     if (scope_ref > 0) scope_.register_task(ar.slot);
     s.fanout_total = scope_ref;
-    // 5. Key on the identity's canonical hash, so a Tensor carrying the same
+    // 5. Key on the canonical identity, so a Tensor carrying the same
     //    identity resolves to this slot in infer_deps. Journal the key before
     //    TensorMap publication so cancellation can erase every entry that
     //    became visible before a later failure.
-    uint64_t key = CanonicalIdentityHash{}(identity);
+    TensorKey key = TensorKey::local_host(identity);
     s.output_keys.push_back(key);
     tensormap_.insert(current_run_id, key, ar.slot);
     // 6. Sim self-consume so the fanout-release threshold math aligns with

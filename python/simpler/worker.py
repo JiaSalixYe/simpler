@@ -160,6 +160,7 @@ from .buffer import (
     ImportRegistry,
     LocalEndpointBufferIdentityAllocator,
     _DeviceBufferSource,
+    _HostBufferRegistry,
     _NativeRegistration,
     _wrap_heap_allocation,
     buffer_reference,
@@ -884,7 +885,6 @@ _CTRL_OP_NAMES[_CTRL_DEVICE_MEMORY_INFO] = "device_memory_info"
 _CTRL_HOST_DDR = 29
 _CTRL_OP_NAMES[_CTRL_HOST_DDR] = "host_ddr"
 _CALENDAR_PGO_PLATFORMS = ("a5", "a5sim", "a6")
-_L3_HOST_MAP_PLATFORMS = ("a2a3", "a5")
 
 # Publish every diagnostic run this chip child has closed. 26 is the delegated
 # region control; 27 mirrors worker_manager.h::CTRL_DFX_FLUSH.
@@ -3365,6 +3365,10 @@ def _ensure_prepared(cw, registry, prepared, cid: int, *, device_id: int) -> Non
     prepared.add(cid)
 
 
+def _supports_local_host_mappings(platform: str | None, runtime: str | None) -> bool:
+    return platform in ("a2a3", "a5") and runtime == "tensormap_and_ringbuffer"
+
+
 def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives explicit handler dependencies and carries one control branch per sub-command
     cw: _ChipWorker,
     buf: memoryview,
@@ -3424,12 +3428,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             shared_heap_files=shared_heap_files,
         )
     )
-    if (
-        chip_count >= 1
-        and chip_rank is not None
-        and chip_platform in _L3_HOST_MAP_PLATFORMS
-        and chip_runtime == "tensormap_and_ringbuffer"
-    ):
+    if chip_count >= 1 and chip_rank is not None and _supports_local_host_mappings(chip_platform, chip_runtime):
         import_registry.host_mappings = ChildHostMappings(
             cw,
             import_registry,
@@ -5453,6 +5452,10 @@ class _HeldFifoFull(Exception):
     """Admission needs outer completion of the FIFO head's predecessor."""
 
 
+class _WorkerClosedError(RuntimeError):
+    """An operation lease was refused because close() fenced admission."""
+
+
 class _DomainAdmissionStopped(RuntimeError):
     """The allocation was refused before any rank received a request."""
 
@@ -7060,6 +7063,7 @@ class Worker:
         self._device_group_directory: tempfile.TemporaryDirectory | None = None
         self._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(self._owner_instance_id)
         self._buffers: dict[CanonicalIdentity, Buffer] = {}
+        self._host_buffers: _HostBufferRegistry | None = None
         # A nested task sees a fresh descriptor. Only the private backing is
         # registered for teardown and shared with downstream MPI endpoints.
         self._mpi_host_loans: dict[CanonicalIdentity, tuple[Buffer, Buffer]] = {}
@@ -8536,7 +8540,8 @@ class Worker:
                 allow_continuation and self._lifecycle is _Lifecycle.CLOSED and self._lease_depth.get(tid, 0) > 0
             )
             if self._lifecycle is not _Lifecycle.READY and not continued:
-                raise RuntimeError(f"Worker.{api}: requires an initialized (READY) worker") from self._startup_error
+                error = _WorkerClosedError if self._lifecycle is _Lifecycle.CLOSED else RuntimeError
+                raise error(f"Worker.{api}: requires an initialized (READY) worker") from self._startup_error
             session = self._mpi_direct_session
             if session is not None and session.job_failed is not None and session.job_failed():
                 if not (allow_continuation and self._lease_depth.get(tid, 0) > 0):
@@ -10544,6 +10549,8 @@ class Worker:
 
             platform = self._config["platform"]
             runtime = self._config["runtime"]
+            if _supports_local_host_mappings(platform, runtime):
+                self._host_buffers = _HostBufferRegistry(self._registry_lock, self._buffers)
             builder = RuntimeBuilder(platform)
             binaries = builder.get_binaries(runtime)
 
@@ -17094,15 +17101,14 @@ class Worker:
             yield
 
     def _l3_host_mappings(self) -> ParentHostMappings:
-        if (
-            self.level != 3
-            or self._config.get("platform") not in _L3_HOST_MAP_PLATFORMS
-            or self._config.get("runtime") != "tensormap_and_ringbuffer"
+        if self.level != 3 or not _supports_local_host_mappings(
+            self._config.get("platform"), self._config.get("runtime")
         ):
             raise RuntimeError("L3 MAP requires local onboard A3 or A5 tensormap_and_ringbuffer children")
         members = tuple(range(len(self._config.get("device_ids", ()))))
         if not members:
             raise ValueError("L3 MAP requires local chip workers")
+        assert self._host_buffers is not None
         with self._host_group_mutex:
             if self._host_group_mappings is None:
                 native = self._worker
@@ -17115,7 +17121,8 @@ class Worker:
                         WorkerType.NEXT_LEVEL, member, _CTRL_HOST_DDR, payload, self._py_control_timeout_s
                     )
 
-                self._host_group_mappings = ParentHostMappings(
+                mappings = ParentHostMappings(
+                    owner_instance_id=owner_instance_id,
                     members=members,
                     # CLOSED fences new operations; admitted callbacks retain
                     # this exact context until their operation leases drain.
@@ -17127,6 +17134,9 @@ class Worker:
                     dispatch=dispatch,
                     fanout=lambda items, target: _start_and_join_threads(items, target, name_prefix="host_ddr_chip_"),
                 )
+                with self._registry_lock:
+                    self._host_buffers.set_reuse_locked(enabled=True)
+                    self._host_group_mappings = mappings
         return self._host_group_mappings
 
     def _require_child_available(self, worker_id: int) -> None:
@@ -17473,8 +17483,11 @@ class Worker:
             owner_worker_path=_format_worker_path(int(self.level)),
             generation=int(identity.generation),
         )
-        with self._registry_lock:
-            self._buffers[identity] = buffer
+        if self._host_buffers is not None:
+            self._host_buffers.register(buffer)
+        else:
+            with self._registry_lock:
+                self._buffers[identity] = buffer
         return buffer
 
     def _close_chip_import_registry(self) -> None:
@@ -17526,10 +17539,16 @@ class Worker:
         _check_domain_initializer_context(self, "Worker.release_buffer")
         identity = buffer.identity
         registration = buffer._source_registration
+        host = buffer._host_registration
         if registration is not None:
             source, registered_identity = registration
             if source is not self._device_buffer_source or registered_identity != identity:
                 raise ValueError("Worker.release_buffer requires a Buffer created by this Worker")
+        elif host is not None or (self._host_buffers is not None and buffer.backend_kind == BackendKind.POSIX_SHM):
+            if host is None or self._host_buffers is None or not self._host_buffers.owns(host, buffer, identity):
+                raise ValueError("Worker.release_buffer requires a Buffer created by this Worker")
+            if host.imports_released:
+                return
         else:
             with self._registry_lock:
                 owner = self._buffers.get(identity)
@@ -17556,11 +17575,33 @@ class Worker:
                 for touched in self._chip_run_touched_identities.values():
                     if identity in touched:
                         raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight L2 run")
-        buffer.close()
-        self._release_import_recursive(identity)
-        if registration is None:
-            with self._registry_lock:
-                self._buffers.pop(identity, None)
+        self._close_owned_buffer(buffer, identity)
+
+    def _close_owned_buffer(self, buffer: Buffer, identity: CanonicalIdentity) -> None:
+        if (host := buffer._host_registration) is None:
+            buffer.close()
+            self._release_import_recursive(identity)
+            if buffer._source_registration is None:
+                with self._registry_lock:
+                    self._buffers.pop(identity, None)
+            return
+
+        try:
+            buffer._close_backing()
+            with (
+                host.release_lock,
+                self._operation_lease("release_buffer", allow_continuation=True, retiring_export=True),
+            ):
+                if host.imports_released:
+                    return
+                self._release_import_recursive(host.identity)
+                assert self._host_buffers is not None
+                self._host_buffers.retire(buffer, host.identity)
+                host.imports_released = True
+        except _WorkerClosedError:
+            # Teardown owns the child caches, but cannot stand in for a failed backing close.
+            if not buffer.closed or buffer.shm is not None:
+                raise
 
     def teardown_reports(self) -> dict[int, TeardownReport]:
         """What each reaped chip child observed about its own device teardown.
@@ -18544,13 +18585,7 @@ class Worker:
                 if host_args.transfer(i) == TensorTransfer.MAP
             ]
             return host_args, None, maps
-        supported = (
-            self.level == 3
-            and self._config.get("platform") in _L3_HOST_MAP_PLATFORMS
-            and self._config.get("runtime") == "tensormap_and_ringbuffer"
-            and bool(self._config.get("device_ids", ()))
-        )
-        mappings = self._l3_host_mappings() if has_map or supported else self._host_group_mappings
+        mappings = self._l3_host_mappings() if has_map or self._host_buffers is not None else self._host_group_mappings
         return host_args, mappings, []
 
     def _acquire_l3_host_args(self, run_id, resources, host_args, mappings, mpi_maps):
@@ -19623,6 +19658,8 @@ class Worker:
                             self._scoped_handles = {}
                             self._failed_subtree_installs.clear()
                             self._direct_registrations.clear()
+                            if self._host_buffers is not None:
+                                self._host_buffers.set_reuse_locked(enabled=False)
                     cleanup_complete = (
                         drain_complete and (not teardown_tree or teardown_completed) and self._close_cleanup_complete()
                     )

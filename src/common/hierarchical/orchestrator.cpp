@@ -1501,9 +1501,7 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
     // A 0-byte request has no buffer for anyone to depend on, so registering a
     // mapping would only wire a consumer to a backing that does not exist.
     if (ptr != 0) {
-        // A ChipTensor over this VA carries the same identity, so keying on the
-        // identity's canonical hash is what lets infer_deps resolve it here.
-        TensorKey key = TensorKey::local_host(CanonicalIdentityHash{}(identity));
+        TensorKey key = TensorKey::local_host(identity);
         // Prepare the cleanup journal before publishing the TensorMap entry.
         // A failed insert then leaves either no mapping or a mapping cancellation
         // can erase; the reverse order can leak an unjournaled producer entry.
@@ -2291,11 +2289,9 @@ void Orchestrator::infer_deps(
             TensorFootprint view{};
             bool has_key = false;
             if (const auto *storage = inputs.spmd ? nullptr : a.storage_reference(static_cast<size_t>(i))) {
-                CanonicalIdentityHash idh;
-                const auto identity = static_cast<uint64_t>(idh(storage->identity));
                 key = r.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
-                          TensorKey::local_child(identity, storage->source_worker_id) :
-                          TensorKey::local_host(identity);
+                          TensorKey::local_child(storage->identity, storage->source_worker_id) :
+                          TensorKey::local_host(storage->identity);
                 view = tensor_footprint(r);
                 view.byte_offset = tensor_add_sat(storage->byte_origin, view.byte_offset);
                 view.backing_nbytes = storage->nbytes;
@@ -2326,11 +2322,9 @@ void Orchestrator::infer_deps(
                 // Key a local Tensor by its canonical identity alone, so every view of one backing
                 // lands on one key and no real dependency can hide behind a differing offset. The
                 // view geometry decides which of those candidates actually conflict.
-                CanonicalIdentityHash idh;
-                uint64_t k = idh(r.buffer.identity);
                 key = r.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
-                          TensorKey::local_child(k, worker_id) :
-                          TensorKey::local_host(k);
+                          TensorKey::local_child(r.buffer.identity, worker_id) :
+                          TensorKey::local_host(r.buffer.identity);
                 view = tensor_footprint(r);
                 has_key = true;
             }

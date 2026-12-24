@@ -1171,10 +1171,7 @@ class Orchestrator:
             return None if writing else bytes(host.shm.buf[:size])
         finally:
             # Control copies have finished and this private staging buffer was never submitted.
-            host.close()
-            self._worker._release_import_recursive(host.identity)
-            with self._worker._registry_lock:
-                self._worker._buffers.pop(host.identity, None)
+            self._worker._close_owned_buffer(host, host.identity)
 
     def create_worker_chip_region(self, *, worker_id: int | WorkerTopology, payload_bytes: int, counter_bytes: int):
         """Create an L3-L2 communication region on one NEXT_LEVEL chip worker."""
