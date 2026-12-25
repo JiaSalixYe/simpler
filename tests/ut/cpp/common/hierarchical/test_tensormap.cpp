@@ -19,10 +19,10 @@
 #include "tensormap.h"
 
 // Helper: host key (worker_id=-1)
-static TensorKey hk(uint64_t ptr) { return TensorKey::local_host(ptr); }
+static TensorKey hk(uint64_t id) { return TensorKey::local_host({{}, id, 1, {}}); }
 
 // Helper: child key scoped by NEXT_LEVEL worker id.
-static TensorKey ck(uint64_t ptr, int32_t worker_id) { return TensorKey::local_child(ptr, worker_id); }
+static TensorKey ck(uint64_t id, int32_t worker_id) { return TensorKey::local_child({{}, id, 1, {}}, worker_id); }
 static constexpr RunId RUN1 = 1;
 static constexpr RunId RUN2 = 2;
 
@@ -125,13 +125,20 @@ TEST(TensorMap, MultipleEntries) {
 
 // --- TensorKey compound key tests ---
 
-TEST(TensorMap, SamePtrDifferentEndpointAreDistinct) {
+TEST(TensorMap, DifferentEndpointsAreDistinct) {
     TensorMap tm;
     tm.insert(RUN1, ck(0xABC, 0), whole(), 10);
     tm.insert(RUN1, ck(0xABC, 1), whole(), 20);
+    auto remote = [](int owner, uint64_t generation) {
+        return TensorKey::remote_buffer(TensorAddressKind::REMOTE_BUFFER, owner, 0xABC, generation, 0);
+    };
+    tm.insert(RUN1, remote(0, 1), whole(), 30);
     EXPECT_EQ(sole(tm, RUN1, ck(0xABC, 0)), 10);
     EXPECT_EQ(sole(tm, RUN1, ck(0xABC, 1)), 20);
-    EXPECT_EQ(tm.size(), 2);
+    EXPECT_EQ(sole(tm, RUN1, remote(0, 1)), 30);
+    EXPECT_EQ(sole(tm, RUN1, remote(1, 1)), INVALID_SLOT);
+    EXPECT_EQ(sole(tm, RUN1, remote(0, (1ULL << 32) + 1)), INVALID_SLOT);
+    EXPECT_EQ(tm.size(), 3);
 }
 
 TEST(TensorMap, HostAndChildKeyAreDistinct) {

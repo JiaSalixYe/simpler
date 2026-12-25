@@ -244,10 +244,9 @@ bool record_resource(
     return true;
 }
 
-TensorKey local_tensor_key(const BufferDescriptor &d, int32_t target) {
-    const auto hash = CanonicalIdentityHash{}(d.identity);
-    return d.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ? TensorKey::local_child(hash, target) :
-                                                                           TensorKey::local_host(hash);
+TensorKey local_tensor_key(const CanonicalIdentity &id, uint8_t address_space, int32_t worker_id) {
+    return address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ? TensorKey::local_child(id, worker_id) :
+                                                                         TensorKey::local_host(id);
 }
 
 }  // namespace
@@ -256,7 +255,10 @@ void GroupAccess::add(const Tensor &view, TensorArgType tag, int32_t target) {
     if (complete && !record_resource(resources, view, tag, target)) complete = false;
     if (tag == TensorArgType::NO_DEP || !view.buffer.nbytes) return;
     if (!reads_collected && tag == TensorArgType::INPUT) return;
-    dependencies.add(local_tensor_key(view.buffer, target), tensor_footprint(view), tag, reads_collected);
+    dependencies.add(
+        local_tensor_key(view.buffer.identity, view.buffer.address_space, target), tensor_footprint(view), tag,
+        reads_collected
+    );
 }
 
 struct Orchestrator::Inputs {
@@ -1741,9 +1743,7 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
         // A 0-byte request has no buffer for anyone to depend on, so registering a
         // mapping would only wire a consumer to a backing that does not exist.
         if (ptr != 0) {
-            // A ChipTensor over this VA carries the same identity, so keying on the
-            // identity's canonical hash is what lets infer_deps resolve it here.
-            TensorKey key = TensorKey::local_host(CanonicalIdentityHash{}(identity));
+            TensorKey key = TensorKey::local_host(identity);
             // Prepare the cleanup journal before publishing the TensorMap entry.
             // A failed insert then leaves either no mapping or a mapping cancellation
             // can erase; the reverse order can leak an unjournaled producer entry.
@@ -2678,11 +2678,7 @@ void Orchestrator::infer_deps(
             TensorFootprint view{};
             bool has_key = false;
             if (const auto *storage = a.storage_reference(static_cast<size_t>(i))) {
-                CanonicalIdentityHash idh;
-                const auto identity = static_cast<uint64_t>(idh(storage->identity));
-                key = r.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
-                          TensorKey::local_child(identity, storage->source_worker_id) :
-                          TensorKey::local_host(identity);
+                key = local_tensor_key(storage->identity, r.buffer.address_space, storage->source_worker_id);
                 view = tensor_footprint(r);
                 view.byte_offset = tensor_add_sat(storage->byte_origin, view.byte_offset);
                 view.backing_nbytes = storage->nbytes;
@@ -2710,7 +2706,7 @@ void Orchestrator::infer_deps(
             }
             if (!has_key) {
                 if (r.buffer.nbytes == 0) continue;  // placeholder / null ref — nothing to track
-                key = local_tensor_key(r.buffer, worker_id);
+                key = local_tensor_key(r.buffer.identity, r.buffer.address_space, worker_id);
                 view = tensor_footprint(r);
             }
             accesses.add(key, view, tag);
